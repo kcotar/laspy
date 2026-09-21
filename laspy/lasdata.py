@@ -439,6 +439,14 @@ class LasData:
     def __getitem__(self, item):
         try:
             item_is_list_of_str = all(isinstance(el, str) for el in iter(item))
+            # `all` is vacuously True for an empty iterable, but an empty index is a
+            # selection of zero points, not a list of dimension names. Without this,
+            # `las[np.array([], dtype=int)]` - what an argsort or a mask over a
+            # zero-point file gives you - returns a bare point record instead of a
+            # LasData, and the next LasData call on it fails as a dimension lookup
+            # ("<method> is not a valid dimension").
+            if item_is_list_of_str and len(item) == 0:
+                item_is_list_of_str = False
         except TypeError:
             item_is_list_of_str = False
 

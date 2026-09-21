@@ -293,6 +293,56 @@ def test_las_data_getitem_slice():
     assert np.all(las.classification[10:] == 0)
 
 
+def test_las_data_getitem_empty_indices():
+    """An empty index selects no points; it is not a list of dimension names.
+
+    `all(isinstance(el, str) for el in item)` is vacuously True for an empty
+    iterable, so an empty selection used to be routed to the dimension-name
+    branch and came back as a bare point record.
+    """
+    las = laspy.read(simple_las)
+
+    for empty in (np.array([], dtype=np.int64), np.array([], dtype=bool), []):
+        sliced_las = las[empty]
+        assert isinstance(sliced_las, laspy.LasData)
+        assert len(sliced_las.points) == 0
+        assert sliced_las.header.point_count == 0
+
+
+def test_las_data_getitem_mask_that_keeps_nothing():
+    las = laspy.read(simple_las)
+
+    sliced_las = las[las.classification == 255]
+
+    assert isinstance(sliced_las, laspy.LasData)
+    assert len(sliced_las.points) == 0
+
+
+def test_las_data_getitem_on_a_zero_point_file():
+    """Indexing a file that holds no points at all must still give a LasData."""
+    header = laspy.LasHeader(point_format=6, version="1.4")
+    header.add_extra_dim(laspy.ExtraBytesParams(name="point_order_id", type=np.uint32))
+    las = laspy.LasData(header)
+    assert len(las.points) == 0
+
+    sliced_las = las[np.argsort(las.point_order_id)]
+
+    assert isinstance(sliced_las, laspy.LasData)
+    assert len(sliced_las.points) == 0
+    # the LasData API, not the point record's dimension lookup
+    sliced_las.remove_extra_dim("point_order_id")
+    assert "point_order_id" not in sliced_las.point_format.extra_dimension_names
+
+
+def test_las_data_getitem_dimension_names_still_returns_dimensions():
+    las = laspy.read(simple_las)
+
+    assert np.allclose(np.asarray(las["x"]), np.asarray(las.x))
+    xyz = las[["x", "y", "z"]]
+    assert not isinstance(xyz, laspy.LasData)
+    assert len(xyz) == len(las.points)
+
+
 def test_change_scaling():
     """Check our change scaling method.
 
