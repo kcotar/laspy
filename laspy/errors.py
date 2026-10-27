@@ -29,10 +29,13 @@ class TruncatedPointDataError(LaspyException):
     """The point data ends before the header's declared point count.
 
     Raised by :meth:`laspy.LasReader.read_points` when the source yields fewer point
-    records than the header promises, which means the file was truncated by a cut-short
-    export or transfer. Upstream laspy only logs this and returns a short record, so the
-    caller silently processes a partial file; this fork raises instead. Pass
-    ``strict_point_count=False`` to :func:`laspy.open` for the old permissive behaviour.
+    records than the header promises, and by :class:`laspy.CopcReader` when a hierarchy
+    page or a run of point chunks ends before its declared size, which means the file was
+    truncated by a cut-short export or transfer. Upstream laspy only logs this (or, for
+    COPC, parses the short read) and returns a short record, so the caller silently
+    processes a partial file; this fork raises instead. Pass
+    ``strict_point_count=False`` to :func:`laspy.open` for the old permissive behaviour
+    (``CopcReader`` has no opt-out).
 
     Keep this constructible from its message alone: exceptions cross Ray object
     boundaries by pickle, which reconstructs them as ``cls(*self.args)`` and then

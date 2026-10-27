@@ -27,12 +27,29 @@ except ModuleNotFoundError:
 import numpy as np
 
 from .compression import DecompressionSelection
-from .errors import LaspyException, LazError
+from .errors import LaspyException, LazError, TruncatedPointDataError
 from .header import LasHeader
 from .point.record import PackedPointRecord, ScaleAwarePointRecord
 from .vlrs.known import BaseKnownVLR
 
 DEFAULT_HTTP_WORKERS_NUM = multiprocessing.cpu_count() * 5
+
+
+def _read_exactly(source, offset: int, size: int, what: str) -> bytes:
+    """``size`` bytes of ``source`` at ``offset``, or TruncatedPointDataError.
+
+    Upstream laspy parses whatever a short read returns. The root hierarchy page sits at the
+    end of a COPC file, so a cut-short download loses it first and the file then reads as 0
+    points (or as the few nodes a partial page still lists) without any error.
+    """
+    source.seek(offset)
+    data = source.read(size)
+    if len(data) != size:
+        raise TruncatedPointDataError(
+            f"File is truncated: the COPC {what} at byte {offset} needs {size} bytes "
+            f"but only {len(data)} are present."
+        )
+    return data
 
 
 def requests_retry_session(
@@ -428,8 +445,9 @@ def load_octree_for_query(
 
         # get the info of the node
         if entry.point_count == -1:
-            source.seek(entry.offset)
-            page_bytes = source.read(entry.byte_size)
+            page_bytes = _read_exactly(
+                source, entry.offset, entry.byte_size, "hierarchy page"
+            )
             page = HierarchyPage.from_bytes(page_bytes)
             hierarchy_page.entries.update(page.entries)
             nodes_to_load.insert(0, current_node)
@@ -478,8 +496,7 @@ class HttpFetcherThread(Thread):
             while not self.query_queue.empty():
                 offset, size = self.query_queue.get()
                 try:
-                    http_reader.seek(offset)
-                    data = http_reader.read(size)
+                    data = _read_exactly(http_reader, offset, size, "point chunks")
                     self.result_queue.put((data, offset))
                 except Exception as e:
                     self.result_queue.put(e)
@@ -530,8 +547,7 @@ def http_thread_executor_strategy(
     with ThreadPoolExecutor(max_workers=num_threads) as downloader_pool:
 
         def fetch_data_job(source, offset, size):
-            source.seek(offset)
-            return source.read(size)
+            return _read_exactly(source, offset, size, "point chunks")
 
         jobs = []
         for offset, size in byte_queries:
@@ -662,8 +678,12 @@ class CopcReader:
 
         self.laszip_vlr = self.header.vlrs.pop(self.header.vlrs.index("LasZipVlr"))
 
-        self.source.seek(self.copc_info.hierarchy_root_offset)
-        root_page_bytes = self.source.read(self.copc_info.hierarchy_root_size)
+        root_page_bytes = _read_exactly(
+            self.source,
+            self.copc_info.hierarchy_root_offset,
+            self.copc_info.hierarchy_root_size,
+            "root hierarchy page",
+        )
         # At first the hierary only contains the root page entries
         # but it will get updated as the queries may need more pages
         self.root_page = HierarchyPage.from_bytes(root_page_bytes)
@@ -729,12 +749,21 @@ class CopcReader:
                 source = HttpRangeStream(source)
             else:
                 source = open(source, mode="rb")
+            opened_here = True
+        else:
+            opened_here = False
 
-        return cls(
-            source,
-            http_num_threads=http_num_threads,
-            decompression_selection=decompression_selection,
-        )
+        try:
+            return cls(
+                source,
+                http_num_threads=http_num_threads,
+                decompression_selection=decompression_selection,
+            )
+        except BaseException:
+            # nobody else holds the file object opened above
+            if opened_here:
+                source.close()
+            raise
 
     def query(
         self,
@@ -903,13 +932,23 @@ class CopcReader:
             for offset, size in byte_queries:
                 self.source.seek(offset)
                 cc = citer.next(size)
-                self.source.readinto(cc)
+                # a raw stream may fill the buffer over several calls; 0 is the end
+                n_read = 0
+                while n_read < size:
+                    n = self.source.readinto(cc[n_read:])
+                    if not n:
+                        break
+                    n_read += n
+                if n_read != size:
+                    raise TruncatedPointDataError(
+                        f"File is truncated: the COPC point chunks at byte {offset} need "
+                        f"{size} bytes but only {n_read} are present."
+                    )
         else:
             citer = ChunkIter(compressed_bytes)
             for offset, size in byte_queries:
-                self.source.seek(offset)
                 cc = citer.next(size)
-                cc[:] = self.source.read(size)
+                cc[:] = _read_exactly(self.source, offset, size, "point chunks")
 
         return compressed_bytes, num_points, chunk_table
 
