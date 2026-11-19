@@ -31,6 +31,7 @@ from .errors import LaspyException, LazError, TruncatedPointDataError
 from .header import LasHeader
 from .point.record import PackedPointRecord, ScaleAwarePointRecord
 from .vlrs.known import BaseKnownVLR
+from .vlrs.vlrlist import VLRList
 
 DEFAULT_HTTP_WORKERS_NUM = multiprocessing.cpu_count() * 5
 
@@ -824,6 +825,8 @@ class CopcReader:
         )
         # print("num nodes to query:", len(nodes));
         points = self._fetch_and_decompress_points_of_nodes(nodes)
+        if bounds is None and level is None:
+            self._attach_hierarchy_to_header()
 
         if bounds is not None:
             MINS = np.round(
@@ -845,6 +848,29 @@ class CopcReader:
             keep_mask = x_keep & y_keep & z_keep
             points.array = points.array[keep_mask].copy()
         return points
+
+    def _attach_hierarchy_to_header(self) -> None:
+        """Put the whole hierarchy on ``header.evlrs`` after a full read.
+
+        A full query has loaded every hierarchy page and returns the points
+        node after node in file order, exactly as ``laspy.read`` does. With
+        the hierarchy on the header, ``CopcWriter`` can reuse the source
+        octree for ``LasData(reader.header, points)`` instead of rebuilding
+        it, which would also reorder the points. Partial queries attach
+        nothing: their points do not fill the octree.
+        """
+        hierarchy = CopcHierarchyVlr()
+        hierarchy.data = b"".join(
+            entry.to_bytes()
+            for entry in self.root_page.entries.values()
+            if entry.point_count != -1
+        )
+        evlrs = [
+            vlr
+            for vlr in (self.header.evlrs or [])
+            if not isinstance(vlr, CopcHierarchyVlr)
+        ]
+        self.header.evlrs = VLRList([hierarchy, *evlrs])
 
     def spatial_query(self, bounds: Bounds) -> ScaleAwarePointRecord:
         return self.query(bounds=bounds, level=None)

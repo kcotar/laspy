@@ -351,6 +351,62 @@ def test_copc_edit_rewrite_reuses_octree(copc_file, monkeypatch):
 
 
 @pytest.mark.skipif("not laspy.LazBackend.Lazrs.is_available()")
+@pytest.mark.parametrize(
+    "copc_file",
+    [SIMPLE_COPC_FILE, SIMPLE_COPC_FILE.with_name("simple_with_page.copc.laz")],
+)
+def test_copc_reader_full_query_rewrite_reuses_octree(copc_file, monkeypatch):
+    # A file read in full through CopcReader (not laspy.read) and written
+    # back as COPC must keep the source octree and the input point order.
+    import laspy.copcwriter as copcwriter
+
+    def fail_build(*args, **kwargs):
+        raise AssertionError("octree should not be rebuilt for attribute edits")
+
+    monkeypatch.setattr(copcwriter, "_build_octree", fail_build)
+
+    with laspy.CopcReader.open(copc_file) as reader:
+        las = laspy.LasData(header=reader.header, points=reader.query())
+        source_counts = {
+            (k.level, k.x, k.y, k.z): e.point_count
+            for k, e in reader.root_page.entries.items()
+            if e.point_count != -1
+        }
+    original = np.array(las.points.array)
+    las.classification[:] = 7
+
+    output = io.BytesIO()
+    laspy.CopcWriter.write(output, las.header, las.points)
+
+    with laspy.CopcReader(io.BytesIO(output.getvalue())) as reader:
+        back = reader.query()
+        rewritten_counts = {
+            (k.level, k.x, k.y, k.z): e.point_count
+            for k, e in reader.root_page.entries.items()
+        }
+    for dim in ("X", "Y", "Z", "gps_time"):
+        assert np.array_equal(back.array[dim], original[dim])
+    assert np.all(np.array(back.classification) == 7)
+    assert rewritten_counts == source_counts
+
+
+@pytest.mark.skipif("not laspy.LazBackend.Lazrs.is_available()")
+def test_copc_reader_partial_query_rewrite_rebuilds_octree():
+    # A partial query does not fill the source octree: nothing is attached
+    # to the header and the writer builds a new, valid octree.
+    with laspy.CopcReader.open(SIMPLE_COPC_FILE) as reader:
+        points = reader.query(level=0)
+        assert reader.header.evlrs is None
+        las = laspy.LasData(header=reader.header, points=points)
+
+    output = io.BytesIO()
+    laspy.CopcWriter.write(output, las.header, las.points)
+
+    with laspy.CopcReader(io.BytesIO(output.getvalue())) as reader:
+        assert len(reader.query()) == len(points)
+
+
+@pytest.mark.skipif("not laspy.LazBackend.Lazrs.is_available()")
 def test_copc_edit_rewrite_rebuilds_when_points_moved(monkeypatch):
     # Coordinate edits that move points outside their octree nodes
     # must fall back to a full octree rebuild.
