@@ -1,7 +1,7 @@
 import io
 import logging
 import math
-from collections import deque
+from concurrent.futures import FIRST_COMPLETED, wait
 from copy import deepcopy
 from dataclasses import dataclass, field
 
@@ -13,6 +13,7 @@ from .copc import CopcHierarchyVlr, CopcInfoVlr, Entry, VoxelKey
 from .errors import LaspyException
 from .header import LasHeader
 from .point.record import PackedPointRecord
+from .threads import CHUNK_SIZE, chunk_slices, map_chunks, thread_pool
 from .vlrs.known import LasZipVlr
 from .vlrs.vlrlist import VLRList
 
@@ -90,6 +91,56 @@ class OctreeResult:
     zero_keys: List[VoxelKey] = field(default_factory=list)
 
 
+def _morton_order(codes: np.ndarray, idx_dtype) -> np.ndarray:
+    """The order that sorts the Morton codes. Points with equal codes stay in file order,
+    so there is only one right answer, whatever the number of threads.
+
+    The points are first put into buckets, chunk by chunk, with borders taken from a sample
+    of the codes. Each bucket is then sorted on its own.
+    """
+    n_points = len(codes)
+    n_buckets = min(256, n_points // CHUNK_SIZE + 1)  # a bucket number fits a byte
+    sample = np.sort(codes[:: max(1, n_points // (64 * n_buckets))])
+    borders = sample[np.arange(1, n_buckets) * len(sample) // n_buckets]
+
+    def fill_buckets(chunk):
+        bucket = np.searchsorted(borders, codes[chunk], side="right").astype(np.uint8)
+        in_bucket_order = np.argsort(bucket, kind="stable").astype(idx_dtype)
+        in_bucket_order += idx_dtype(chunk.start)
+        counts = np.bincount(bucket, minlength=n_buckets)
+        return np.split(in_bucket_order, np.cumsum(counts)[:-1])
+
+    def sort_bucket(bucket):
+        indices = np.concatenate([parts[bucket] for parts in chunk_parts])
+        return indices[np.argsort(codes[indices], kind="stable")]
+
+    chunk_parts = map_chunks(fill_buckets, n_points)
+    with thread_pool() as pool:
+        return np.concatenate(list(pool.map(sort_bucket, range(n_buckets))))
+
+
+def _first_of_each(cells: np.ndarray, n_cells: int) -> np.ndarray:
+    """Position of the first point of each cell number in ``cells``, all below ``n_cells``, by
+    cell number"""
+    if n_cells > 4 * len(cells):
+        return np.unique(cells, return_index=True)[1]
+    # Without a sort: assigned from the last point to the first, each cell is left with its
+    # first point. The cells without a point are never read.
+    dtype = np.intp if len(cells) > np.iinfo(np.int32).max else np.int32
+    first = np.empty(n_cells, dtype=dtype)
+    chunks = chunk_slices(len(cells))
+    for chunk in reversed(chunks):
+        positions = np.arange(chunk.stop - 1, chunk.start - 1, -1, dtype=dtype)
+        first[cells[chunk][::-1].copy()] = positions
+    is_first = np.concatenate(
+        [
+            np.flatnonzero(first[cells[c]] == np.arange(c.start, c.stop, dtype=dtype)) + c.start
+            for c in chunks
+        ]
+    )
+    return is_first[np.argsort(cells[is_first])]
+
+
 def _build_octree(
     points: PackedPointRecord,
     header: LasHeader,
@@ -97,8 +148,8 @@ def _build_octree(
     max_depth: Optional[int] = None,
 ) -> OctreeResult:
     n_points = len(points)
-    sx, sy, sz = header.scales
-    ox, oy, oz = header.offsets
+    scales = header.scales
+    offsets = header.offsets
 
     if n_points == 0:
         # Empty input: still emit the mandatory "0-0-0-0" root node so the
@@ -116,164 +167,140 @@ def _build_octree(
             spacing=2.0 / _PDAL_CELL_COUNT,
         )
 
-    # --- Phase 1: Contiguous int32 copies for fast sequential access ---
-    # Used for bounds, morton codes, then freed before argsort to reduce peak.
-    int_x = np.ascontiguousarray(points["X"])
-    int_y = np.ascontiguousarray(points["Y"])
-    int_z = np.ascontiguousarray(points["Z"])
+    if max_depth is None:
+        max_depth = 20
 
-    mins = np.array(
-        [float(int_x.min()) * sx + ox, float(int_y.min()) * sy + oy, float(int_z.min()) * sz + oz],
+    raw_xyz = [points[name] for name in ("X", "Y", "Z")]
+    idx_dtype = np.int32 if n_points <= np.iinfo(np.int32).max else np.intp
+
+    # Our top-down approach needs a finer non-root grid (~222 cells) to capture
+    # enough points at each intermediate level, matching PDAL's output.
+    root_cell_count = _PDAL_CELL_COUNT
+    nonroot_cell_count = math.ceil(128 * math.sqrt(3))  # 222
+
+    # --- Phase 1: Bounds ---
+    limits = np.array(
+        map_chunks(
+            lambda chunk: [(int(a[chunk].min()), int(a[chunk].max())) for a in raw_xyz],
+            n_points,
+        ),
         dtype=np.float64,
     )
-    maxs = np.array(
-        [float(int_x.max()) * sx + ox, float(int_y.max()) * sy + oy, float(int_z.max()) * sz + oz],
-        dtype=np.float64,
-    )
+    mins = limits[:, :, 0].min(axis=0) * scales + offsets
+    maxs = limits[:, :, 1].max(axis=0) * scales + offsets
 
     halfsize = float(np.max(maxs - mins)) / 2.0
     center = mins + halfsize
     if halfsize == 0.0:
         halfsize = 1.0
-
-    if max_depth is None:
-        max_depth = 20
-
-    # Our top-down approach needs a finer non-root grid (~222 cells) to capture
-    # enough points at each intermediate level, matching PDAL's output.
-    root_cell_count = _PDAL_CELL_COUNT
-    nonroot_cell_count = math.ceil(128 * math.sqrt(3))       # 222
     root_min = center - halfsize
     side = 2.0 * halfsize
 
-    # --- Phase 2: Morton codes in 1M-point chunks ---
-    # Limits float64 temporaries to ~24 MB per chunk instead of ~240 MB for
-    # the full dataset.  int_x/y/z provide fast contiguous access.
+    # --- Phase 2: Morton codes, and the order that sorts them ---
     codes = np.empty(n_points, dtype=np.uint64)
-    _CHUNK = 1_000_000
-    for start in range(0, n_points, _CHUNK):
-        end = min(start + _CHUNK, n_points)
-        sl = slice(start, end)
-        ax = int_x[sl].astype(np.float64) * sx + ox
-        ay = int_y[sl].astype(np.float64) * sy + oy
-        az = int_z[sl].astype(np.float64) * sz + oz
-        codes[sl] = _morton_codes(ax, ay, az, root_min, side)
 
-    # --- Phase 3: Sort — free int32 coords first to reduce argsort peak ---
-    del int_x, int_y, int_z
-    idx_dtype = np.int32 if n_points <= np.iinfo(np.int32).max else np.intp
-    all_indices = np.argsort(codes).astype(idx_dtype)
+    def compute_codes(chunk):
+        x, y, z = (
+            a[chunk].astype(np.float64) * scales[i] + offsets[i] for i, a in enumerate(raw_xyz)
+        )
+        codes[chunk] = _morton_codes(x, y, z, root_min, side)
+
+    map_chunks(compute_codes, n_points)
+    order = _morton_order(codes, idx_dtype)
     del codes
 
-    # --- Phase 4: Re-create contiguous int32 coords for BFS ---
-    int_x = np.ascontiguousarray(points["X"])
-    int_y = np.ascontiguousarray(points["Y"])
-    int_z = np.ascontiguousarray(points["Z"])
+    # --- Phase 3: Coordinates in that order, so that a node reads its points in one go ---
+    sorted_xyz = [np.empty(n_points, dtype=np.int32) for _ in raw_xyz]
 
-    # Use int32 grid_keys when cell_count^3 fits, avoiding int64 conversions.
-    max_cc = max(root_cell_count, nonroot_cell_count)
-    use_int32_grid = (max_cc ** 3) < np.iinfo(np.int32).max
+    def sort_coordinates(chunk):
+        for a, sorted_a in zip(raw_xyz, sorted_xyz):
+            sorted_a[chunk] = a[order[chunk]]
 
-    # BFS octree construction with LOD subsampling.
-    root_key = VoxelKey.from_values(0, 0, 0, 0)
-    chunks = []
-    queue = deque()
-    queue.append((root_key, all_indices))
-    max_depth_used = 0
+    map_chunks(sort_coordinates, n_points)
 
-    while queue:
-        key, indices = queue.popleft()
+    # --- Phase 4: Octree construction with LOD subsampling ---
+    # A node owns the points start:end of `order` and `sorted_xyz`. It keeps some of them
+    # and sorts the others by child in place, so nodes can run in any order.
 
-        if len(indices) == 0:
-            continue
-
+    def split_node(key, start, end):
+        """The chunks of a node (and of its children, if they are leaves), and the
+        (key, start, end) of the children to split further."""
         # At max_depth, store all remaining points as a leaf.
         if key.level >= max_depth:
-            chunks.append(OctreeChunk(key=key, point_indices=indices))
-            if key.level > max_depth_used:
-                max_depth_used = key.level
-            continue
+            return [OctreeChunk(key=key, point_indices=order[start:end])], []
 
         # Voxel-occupancy subsampling: always subsample at every level
         # (matching PDAL/untwine behaviour) to produce an even LOD distribution.
-        # indices is Morton-ordered, so np.unique keeps the Morton-first point
-        # per cell — deterministic and spatially representative, no shuffle needed.
         cell_count = root_cell_count if key.level == 0 else nonroot_cell_count
-        node_side = side / (2 ** key.level)
+        node_side = side / (2**key.level)
         node_min = root_min + np.array([key.x, key.y, key.z], dtype=np.float64) * node_side
         cell_w = node_side / cell_count
 
-        # Build grid_keys incrementally, one axis at a time, freeing each
-        # grid-cell array before computing the next.  This avoids having
-        # gx + gy + gz + grid_keys all alive simultaneously.
-        node_min_ix = (node_min[0] - ox) / sx
-        cs_x = sx / cell_w
-        gx = np.clip(((int_x[indices] - node_min_ix) * cs_x).astype(np.int32), 0, cell_count - 1)
-        if use_int32_grid:
-            cc32 = np.int32(cell_count)
-            grid_keys = gx * cc32
-        else:
-            grid_keys = gx.astype(np.int64) * cell_count
-        del gx
+        # The grid cell (numbered within the box of the node's points) and the child of
+        # each point. Compared in integer coordinates.
+        lower = (node_min - offsets) / scales
+        middle = (node_min + node_side / 2.0 - offsets) / scales
 
-        node_min_iy = (node_min[1] - oy) / sy
-        cs_y = sy / cell_w
-        gy = np.clip(((int_y[indices] - node_min_iy) * cs_y).astype(np.int32), 0, cell_count - 1)
-        grid_keys += gy if use_int32_grid else gy.astype(np.int64)
-        del gy
-        grid_keys *= cc32 if use_int32_grid else cell_count
+        def cell_along(axis, values):
+            cell = ((values - lower[axis]) * (scales[axis] / cell_w)).astype(np.int32)
+            return np.clip(cell, 0, cell_count - 1)
 
-        node_min_iz = (node_min[2] - oz) / sz
-        cs_z = sz / cell_w
-        gz = np.clip(((int_z[indices] - node_min_iz) * cs_z).astype(np.int32), 0, cell_count - 1)
-        grid_keys += gz if use_int32_grid else gz.astype(np.int64)
-        del gz
+        node_xyz = [a[start:end] for a in sorted_xyz]
+        first_cell = [cell_along(i, a.min()) for i, a in enumerate(node_xyz)]
+        n_cells = [cell_along(i, a.max()) - first_cell[i] + 1 for i, a in enumerate(node_xyz)]
+        cells = np.empty(end - start, dtype=np.int32)
+        child = np.empty(end - start, dtype=np.uint8)
+        for chunk in chunk_slices(end - start):
+            cell = 0
+            octant = 0
+            for i, a in enumerate(node_xyz):
+                cell = cell * n_cells[i] + (cell_along(i, a[chunk]) - first_cell[i])
+                octant = octant | ((a[chunk] >= middle[i]).astype(np.uint8) << i)
+            cells[chunk] = cell
+            child[chunk] = octant
 
-        _, first_occ = np.unique(grid_keys, return_index=True)
-        del grid_keys
+        # The node keeps the Morton-first point of each cell: deterministic and spatially
+        # representative, no shuffle needed.
+        kept = _first_of_each(cells, int(np.prod(n_cells)))
+        kept_indices = order[start:end][kept]
+        del cells
 
-        keep_mask = np.zeros(len(indices), dtype=bool)
-        keep_mask[first_occ] = True
-
-        node_indices = indices[first_occ]
-        remaining_indices = indices[~keep_mask]  # Morton order preserved
-        del keep_mask
-
-        chunks.append(OctreeChunk(key=key, point_indices=node_indices))
-        if key.level > max_depth_used:
-            max_depth_used = key.level
-
-        # If all points fit in unique cells, nothing left for children.
-        if len(remaining_indices) == 0:
-            continue
-
-        # Partition remaining (Morton-ordered) into 8 children by octant.
-        # Each child's subset is also Morton-ordered — no re-sort needed.
-        # Compare in integer coordinate space to avoid float64 allocation.
-        node_center_ix = (node_min[0] + node_side / 2.0 - ox) / sx
-        node_center_iy = (node_min[1] + node_side / 2.0 - oy) / sy
-        node_center_iz = (node_min[2] + node_side / 2.0 - oz) / sz
-
-        octant = (
-            (int_x[remaining_indices] >= node_center_ix).astype(np.uint8)
-            | ((int_y[remaining_indices] >= node_center_iy).astype(np.uint8) << 1)
-            | ((int_z[remaining_indices] >= node_center_iz).astype(np.uint8) << 2)
-        )
-
+        # Sort the others by child, in Morton order within each, and the kept ones last.
+        child[kept] = 8
+        counts = [np.count_nonzero(child == octant) for octant in range(8)]
+        by_child = np.argsort(child, kind="stable")
+        n_remaining = end - start - len(kept)
         # When remaining points are few enough, make children leaf nodes
-        # directly (no further subdivision).  Otherwise enqueue for BFS.
-        make_leaves = len(remaining_indices) <= target_points_per_node
+        # directly (no further subdivision), else split them too.
+        make_leaves = n_remaining <= target_points_per_node
+        for a in [order] if make_leaves else [order, *sorted_xyz]:
+            a[start:end] = a[start:end][by_child]
+        order[start + n_remaining : end] = kept_indices
 
-        for direction in range(8):
-            child_indices = remaining_indices[octant == direction]
-            if len(child_indices) > 0:
-                child_key = key.child(direction)
-                if make_leaves:
-                    chunks.append(OctreeChunk(key=child_key, point_indices=child_indices))
-                    if child_key.level > max_depth_used:
-                        max_depth_used = child_key.level
-                else:
-                    queue.append((child_key, child_indices))
+        chunks = [OctreeChunk(key=key, point_indices=order[start + n_remaining : end])]
+        to_split = []
+        for octant, count in enumerate(counts):
+            if count == 0:
+                continue
+            child_key = key.child(octant)
+            if make_leaves:
+                chunks.append(
+                    OctreeChunk(key=child_key, point_indices=order[start : start + count])
+                )
+            else:
+                to_split.append((child_key, start, start + count))
+            start += count
+        return chunks, to_split
+
+    chunks = []
+    with thread_pool() as pool:
+        running = {pool.submit(split_node, VoxelKey.from_values(0, 0, 0, 0), 0, n_points)}
+        while running:
+            done, running = wait(running, return_when=FIRST_COMPLETED)
+            for node in done:
+                node_chunks, to_split = node.result()
+                chunks.extend(node_chunks)
+                running.update(pool.submit(split_node, *child) for child in to_split)
 
     chunks.sort(key=lambda c: (c.key.level, c.key.x, c.key.y, c.key.z))
     spacing = side / _PDAL_CELL_COUNT
@@ -490,15 +517,16 @@ class CopcWriter:
         compressor = lazrs.ParLasZipCompressor(dest, laz_vlr)
         # After compressor init, it writes 8-byte chunk table offset placeholder
         # First chunk starts at offset_to_point_data + 8
-        for start in range(0, len(chunks), _PARALLEL_CHUNK_BATCH):
-            batch = chunks[start : start + _PARALLEL_CHUNK_BATCH]
-            # Slices (reuse path) stay zero-copy views; index arrays
-            # (rebuild path) copy only this batch's rows.
-            compressor.compress_chunks(
-                [point_records_2d[c.point_indices].ravel() for c in batch]
-            )
-            for chunk in batch:
-                chunk.point_indices = None
+        with thread_pool() as pool:
+            for start in range(0, len(chunks), _PARALLEL_CHUNK_BATCH):
+                batch = chunks[start : start + _PARALLEL_CHUNK_BATCH]
+                # Slices (reuse path) stay zero-copy views; index arrays
+                # (rebuild path) copy only this batch's rows.
+                compressor.compress_chunks(
+                    list(pool.map(lambda c: point_records_2d[c.point_indices].ravel(), batch))
+                )
+                for chunk in batch:
+                    chunk.point_indices = None
         compressor.done()
         end_of_data = dest.tell()
 

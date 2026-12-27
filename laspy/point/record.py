@@ -12,6 +12,7 @@ from typing import Optional
 import numpy as np
 
 from ..point import PointFormat
+from ..threads import map_chunks
 from . import dims
 from .dims import OLD_LASPY_NAMES, ScaledArrayView
 
@@ -130,9 +131,22 @@ class PackedPointRecord:
 
     def copy_fields_from(self, other_record: "PackedPointRecord") -> None:
         """Tries to copy the values of the current dimensions from other_record"""
+        if len(self) != len(other_record):
+            self._copy_fields_from(other_record)
+            return
+        map_chunks(
+            lambda chunk: self[chunk]._copy_fields_from(other_record[chunk]), len(self)
+        )
+
+    def _copy_fields_from(self, other_record: "PackedPointRecord") -> None:
         src_names = set(other_record.point_format.dimension_names)
         copied = set()
-        for dim_name in self.point_format.dimension_names:
+        if self.point_format.id == other_record.point_format.id:
+            # Same layout: copy the bit fields whole, without unpacking their dimensions
+            names = self.array.dtype.names
+        else:
+            names = self.point_format.dimension_names
+        for dim_name in names:
             try:
                 self[dim_name] = np.array(other_record[dim_name])
                 copied.add(dim_name)
